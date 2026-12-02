@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "CLM 自主上下文管理（Context as a File）",
+    "description": "接管默认自动摘要压缩：将实时上下文镜像为可编辑文件，让模型通过普通脚本/工具自主裁剪、重组和管理自身上下文，并支持自然语言即时引导（In-Context Steering）。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

@@ -1,0 +1,11 @@
+# DeepSeek Harness bundle patch for CLM (Context Language Models).
+# Disables the default automatic summarization backend (`compaction-basic`)
+# and mounts `dsh-plugin-clm` as the active `ctx.compaction` provider so the
+# model manages its own live context by editing the mirrored context file.
+
+- id: compaction-basic
+  disabled: true
+
+- insert:
+    - id: clm
+      name: 'dsh-plugin-clm'

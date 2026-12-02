@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "CLM (Context as a File)",
+    "description": "Replaces automatic summary compaction with Context Language Model (CLM) live-context editing: mirrors the active context to a file so the agent can natively prune, reorganize, and steer its own context.",
+    "detail": "docs/DETAIL.md"
+  }
+}
