@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { LlmRuntime, CONTEXT_WINDOW_EXCEEDED_CODE, createMessage, createUserMessage, freezeMessage } from '@deepseek-ai/dsh-llm'
@@ -12,6 +12,7 @@ import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { ToolsService } from '@deepseek-ai/dsh-tools'
+import { executeToolBatch, ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/pipeline'
 import type { PostToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import { AgentRegistry } from '@deepseek-ai/dsh-agent'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
@@ -55,13 +56,14 @@ function appendToolExchange(
   callIdStr: string,
   command: string,
   output: string,
-): void {
+  narration = `Running step ${step}`,
+) {
   session.append('step/start', { turn: 1, step })
   const callId = brandString<ToolCallId>(callIdStr)
   const assistantMsg = createMessage({
     role: 'assistant',
     content: [
-      { type: 'text', text: `Running step ${step}` },
+      ...narration ? [{ type: 'text' as const, text: narration }] : [],
       { type: 'tool-call', id: callId, name: 'bash', arguments: JSON.stringify({ command }) },
     ],
     source: { kind: 'model', provider: 'mock', model: 'mock-model' },
@@ -80,12 +82,13 @@ function appendToolExchange(
     source: { kind: 'tool', callId },
     isError: false,
   }) as ToolResultMessage)
-  session.append('tool/result', {
+  const result = session.append('tool/result', {
     turn: 1,
     step,
     message: toolMsg,
   }, { surfaceOp: 'append' })
   session.append('step/end', { turn: 1, step })
+  return result.seq
 }
 
 /** Minimal stub for workingDirectory so tests point directly to a temp workspace. */
@@ -119,10 +122,11 @@ async function createTestHarness(workspaceDir: string, clmConfig: ClmConfig = {}
     })
   })
 
+  const pipeline = new ToolExecutionPipeline(ctx)
   ctx.tools.setExecutor({
-    describe: () => ({ schemas: [] }),
-    execute: async () => ({ results: [], additionalContexts: [], concludesTurn: false }),
-  } as never)
+    describe: () => ({ schemas: ctx.tools.schemas() }),
+    execute: input => executeToolBatch(input, pipeline, () => 1),
+  })
 
   const clm = ctx.compaction as ClmCompactionEngine
   const session = ctx.sessions.create(SessionId('test-session-1'), {
@@ -145,7 +149,7 @@ describe('ClmCompactionEngine integration with real DeepSeek Harness services', 
     }
   })
 
-  it('mounts as ctx.compaction, registers CLM system prompt, and mirrors editable turns', async () => {
+  it('mounts as ctx.compaction, registers CLM system prompt, and mirrors selected turns', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-clm-int-'))
     tmpDirs.push(tmp)
     const { ctx, clm, session, agent } = await createTestHarness(tmp, {
@@ -174,192 +178,229 @@ describe('ClmCompactionEngine integration with real DeepSeek Harness services', 
     expect(clmSection?.text).toContain('Always preserve exact file paths')
   })
 
-  it('performs 1-to-1 in-place tool/result rewrite without touching paired assistant message', async () => {
+  it.each(['fit', 'shrink'] as const)('keeps original tool messages when the mirror changes under %s', async editGate => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-clm-int-'))
     tmpDirs.push(tmp)
-    const { ctx, clm, session, agent } = await createTestHarness(tmp, {
-      contextBudgetTokens: 32000,
-    })
+    const { ctx, clm, session, agent } = await createTestHarness(tmp, { editGate })
     contexts.push(ctx)
-
     appendSystemPrompt(session, 'System')
-    appendUserText(session, 'Find failing test')
-    appendToolExchange(session, 1, 'call-1', 'cat huge.log', 'ERROR line\n' + 'noise line '.repeat(400))
-    appendToolExchange(session, 2, 'call-2', 'echo ok', 'ok')
-
-    await clm.refreshMirror(agent)
+    appendUserText(session, 'List files')
+    appendToolExchange(session, 1, 'call-1', 'ls', 'README.md and LICENSE')
+    const snapshot = await clm.refreshMirror(agent)
     const { location } = clm.inspectSession(session)
-    const beforeSurfaceNodes = [...session.surface.nodes]
-    const beforeTokens = ctx.tokenMeter.measure(session).totalTokens
-
-    // Model edits ONLY turn 2 (the huge tool output) via bash/python.
-    const original = fs.readFileSync(location.absolutePath, 'utf8')
-    const edited = original.replace(
-      /(\[\[CTX_TURN 2 role=tool\]\]\n)[\s\S]*?(?=\n\n\[\[CTX_TURN 3)/,
-      '$1[trimmed log: 1 ERROR line found]',
-    )
-    fs.writeFileSync(location.absolutePath, edited, 'utf8')
-
-    const outcome = clm.syncFromMirror(session, tmp)
-    expect(outcome.status).toBe('applied')
-    expect(outcome.plan?.kind).toBe('tool-result-rewrite')
-
-    const afterTokens = ctx.tokenMeter.measure(session).totalTokens
-    expect(afterTokens).toBeLessThan(beforeTokens)
-
-    // Verify surface length stayed identical and surrounding nodes kept exact seqs (prefix preserved!).
-    expect(session.surface.nodes.length).toBe(beforeSurfaceNodes.length)
-    expect(session.surface.nodes[0]).toBe(beforeSurfaceNodes[0])
-    expect(session.surface.nodes[1]).toBe(beforeSurfaceNodes[1])
-    expect(session.surface.nodes[2]).toBe(beforeSurfaceNodes[2]) // paired assistant untouched!
-    expect(session.surface.nodes[4]).toBe(beforeSurfaceNodes[4]) // later turns untouched!
-
-    // Verify canonical replay via dsh's official foldSurface passes with zero errors.
-    const folded = foldSurface(session.snapshotEvents())
-    expect(folded.nodes).toEqual([...session.surface.nodes])
-  })
-
-  it('performs prefix- and suffix-preserving balanced span replacement for multi-turn rewrites', async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-clm-int-'))
-    tmpDirs.push(tmp)
-    const { ctx, clm, session, agent } = await createTestHarness(tmp, {
-      contextBudgetTokens: 32000,
-    })
-    contexts.push(ctx)
-
-    appendSystemPrompt(session, 'System')
-    appendUserText(session, 'Refactor module')
-    // Turn 1-2: keep untouched (prefix)
-    appendToolExchange(session, 1, 'call-1', 'git status', 'clean tree')
-    // Turn 3-6: bulky exploration turns to compact into one custom `role=notes` block
-    appendToolExchange(session, 2, 'call-2', 'grep -rn foo src/', 'match '.repeat(300))
-    appendToolExchange(session, 3, 'call-3', 'grep -rn bar src/', 'other '.repeat(300))
-    // Turn 7-8: keep untouched (suffix)
-    appendToolExchange(session, 4, 'call-4', 'pnpm test', '3 passed')
-
-    await clm.refreshMirror(agent)
-    const { location } = clm.inspectSession(session)
+    const originalMessages = session.deriveMessages()
     const originalNodes = [...session.surface.nodes]
-    const original = fs.readFileSync(location.absolutePath, 'utf8')
+    const originalSeq = session.seq
 
-    // Collapse turns 3..6 into a single emergent `role=notes` block while keeping turns 1..2 and 7..8.
-    const edited = original.replace(
-      /\[\[CTX_TURN 3 role=assistant\]\][\s\S]*?(?=\n\n\[\[CTX_TURN 7 role=assistant\]\])/,
-      '[[CTX_TURN 3 role=notes]]\nEXPLORATION SUMMARY: foo is in src/a.ts:12; bar is unused.',
-    )
-    fs.writeFileSync(location.absolutePath, edited, 'utf8')
-
-    const outcome = clm.syncFromMirror(session, tmp)
-    expect(outcome.status).toBe('applied')
-    expect(outcome.plan?.kind).toBe('span-replace')
-    if (outcome.plan?.kind === 'span-replace') {
-      expect(outcome.plan.preservedPrefixTurns).toBe(2) // turns 1-2 kept for KV cache!
-      expect(outcome.plan.preservedSuffixTurns).toBe(2) // turns 7-8 kept verbatim!
-      expect(outcome.plan.shadowedSeqs.length).toBe(4)  // turns 3-6 replaced
-    }
-
-    // Protected prefix (nodes 0,1) + preserved editable prefix (nodes 2,3) keep exact seqs.
-    expect(session.surface.nodes.slice(0, 4)).toEqual(originalNodes.slice(0, 4))
-    // Preserved suffix (last 2 nodes) keep exact seqs.
-    expect(session.surface.nodes.slice(-2)).toEqual(originalNodes.slice(-2))
-    // Total surface nodes dropped from 10 to 7 (4 turns collapsed into 1).
-    expect(session.surface.nodes.length).toBe(7)
-
-    // Verify canonical foldSurface replay succeeds and original append-only log retains all raw events.
-    const allEvents = session.snapshotEvents()
-    const folded = foldSurface(allEvents)
-    expect(folded.nodes).toEqual([...session.surface.nodes])
-    expect(allEvents.length).toBeGreaterThan(originalNodes.length)
-  })
-
-  it('rejects context growth under shrink gate and reverts the mirror file on disk', async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-clm-int-'))
-    tmpDirs.push(tmp)
-    const { ctx, clm, session, agent } = await createTestHarness(tmp, {
-      editGate: 'shrink',
-      contextBudgetTokens: 32000,
-    })
-    contexts.push(ctx)
-
-    appendSystemPrompt(session, 'System')
-    appendUserText(session, 'Task')
-    appendToolExchange(session, 1, 'call-1', 'echo hi', 'hi')
-
-    const beforeSnap = await clm.refreshMirror(agent)
-    const { location } = clm.inspectSession(session)
-    const beforeGen = session.surface.replaceGeneration
-
-    // Model accidentally inflates the file instead of shrinking.
-    fs.writeFileSync(location.absolutePath, beforeSnap.text + '\n' + 'bloated '.repeat(500), 'utf8')
-
-    const outcome = clm.syncFromMirror(session, tmp)
-    expect(outcome.status).toBe('rejected')
-    expect(outcome.note).toContain('Edit reverted')
-    expect(session.surface.replaceGeneration).toBe(beforeGen)
-    // Disk file must be rolled back to the last valid snapshot.
-    expect(fs.readFileSync(location.absolutePath, 'utf8')).toBe(beforeSnap.text)
+    fs.writeFileSync(location.absolutePath, snapshot.text.replace('README.md and LICENSE', 'README.md'))
+    expect(clm.syncFromMirror(session, tmp).status).toBe('rejected')
+    expect(session.seq).toBe(originalSeq)
+    expect(session.surface.nodes).toEqual(originalNodes)
+    expect(session.deriveMessages()).toEqual(originalMessages)
+    expect(fs.readFileSync(location.absolutePath, 'utf8')).toBe(snapshot.text)
     expect(clm.inspectSession(session).stats.editsRejected).toBe(1)
   })
 
-  it('detects edits automatically in tools/post-execute and attaches feedback + gauge', async () => {
+  it('restores a divergent mirror from the live session including later turns', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-clm-int-'))
     tmpDirs.push(tmp)
-    const { ctx, clm, session, agent } = await createTestHarness(tmp, {
-      contextBudgetTokens: 32000,
+    const { ctx, clm, session, agent } = await createTestHarness(tmp)
+    contexts.push(ctx)
+    appendSystemPrompt(session, 'System')
+    appendUserText(session, 'Review documentation')
+    appendToolExchange(session, 1, 'call-1', 'ls', 'README.md')
+    await clm.refreshMirror(agent)
+    const { location } = clm.inspectSession(session)
+    appendUserText(session, 'Also review the license')
+    const messages = session.deriveMessages()
+    fs.writeFileSync(location.absolutePath, 'Local draft note')
+
+    expect(clm.syncFromMirror(session, tmp).status).toBe('rejected')
+    expect(session.deriveMessages()).toEqual(messages)
+    const restored = fs.readFileSync(location.absolutePath, 'utf8')
+    expect(restored).toContain('Also review the license')
+    expect(restored).not.toContain('Local draft note')
+    expect(clm.syncFromMirror(session, tmp).status).toBe('unchanged')
+  })
+
+  it.each(['pre-step', 'post-execute', 'sync', 'compact'] as const)(
+    'keeps an out-of-band note out of the model context via %s', async entry => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-clm-int-'))
+      tmpDirs.push(tmp)
+      const { ctx, clm, session, agent } = await createTestHarness(tmp, { contextBudgetTokens: 32000 })
+      contexts.push(ctx)
+      appendSystemPrompt(session, 'System')
+      appendUserText(session, 'Inspect the workspace')
+      appendToolExchange(session, 1, 'call-1', 'ls', 'README.md')
+      const snapshot = await clm.refreshMirror(agent)
+      const { location } = clm.inspectSession(session)
+      const originalMessages = session.deriveMessages()
+      const originalNodes = [...session.surface.nodes]
+      const draft = 'Local draft note'
+      fs.writeFileSync(location.absolutePath, draft)
+      const signal = new AbortController().signal
+
+      switch (entry) {
+        case 'pre-step': {
+          const decision = await ctx.waterfall(
+            'agent/pre-step',
+            { agent, messages: [], turn: 1, step: 2, signal, modelSelection: { provider: 'mock', model: 'mock-model' } },
+            async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [] }),
+          )
+          expect(decision.kind).toBe('enter')
+          if (decision.kind === 'enter') expect(JSON.stringify(decision.messages)).not.toContain(draft)
+          break
+        }
+        case 'post-execute': {
+          const exec = {
+            callId: brandString<ToolCallId>('call-2'), name: 'bash', arguments: { command: 'ls' },
+            agent, signal, token: Symbol('exec'),
+          } as unknown as ToolExecution
+          const result: ToolExecutionResult = { isError: false, value: {}, content: [] }
+          const decision = await ctx.waterfall(
+            'tools/post-execute', exec, result, async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
+          )
+          expect(decision.kind).toBe('accept')
+          expect(JSON.stringify(decision.additionalContexts)).toContain('[CLM context:')
+          expect(JSON.stringify(decision.additionalContexts)).not.toContain(draft)
+          break
+        }
+        case 'sync': {
+          const command = ctx.commands.find(agent, 'clm')!
+          const response = await command.handler({
+            commandId: brandString<CommandId>('cmd-sync'), rawInput: 'sync', attachments: [], agent, signal,
+          })
+          expect(response.text).not.toContain(draft)
+          break
+        }
+        case 'compact':
+          await clm.compactNow(agent, signal)
+          break
+      }
+
+      expect(session.surface.nodes).toEqual(originalNodes)
+      expect(session.deriveMessages()).toEqual(originalMessages)
+      expect(foldSurface(session.snapshotEvents()).nodes).toEqual(originalNodes)
+      expect(fs.readFileSync(location.absolutePath, 'utf8')).toBe(snapshot.text)
+    },
+  )
+
+  it.each(['manual', 'pressure'] as const)('reads a %s checkpoint through the registered tool', async trigger => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-clm-int-'))
+    tmpDirs.push(tmp)
+    const { ctx, session, agent, clm } = await createTestHarness(tmp, {
+      contextBudgetTokens: 2000, reserveTokens: 0,
     })
     contexts.push(ctx)
-
     appendSystemPrompt(session, 'System')
-    appendUserText(session, 'Investigate')
-    appendToolExchange(session, 1, 'call-1', 'cat data.txt', 'data '.repeat(300))
+    appendUserText(session, 'Inspect the log')
+    const output = 'log entry\n'.repeat(1600)
+    const resultSeq = appendToolExchange(session, 1, 'call-log', 'cat log.txt', output, '')
+    const signal = new AbortController().signal
+    await clm.refreshMirror(agent)
 
-    // Run agent/pre-step hook so mirror is refreshed before model turn.
-    const preDecision = await ctx.waterfall(
-      'agent/pre-step',
-      {
-        agent,
-        messages: [],
-        turn: 1,
-        step: 2,
-        signal: new AbortController().signal,
-        modelSelection: { provider: 'mock', model: 'mock-model' },
-      },
-      async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [] }),
-    )
-    expect(preDecision.kind).toBe('enter')
-
-    // Simulate model editing the mirror during a bash tool execution.
-    const { location } = clm.inspectSession(session)
-    fs.writeFileSync(location.absolutePath, '[[CTX_TURN 1 role=notes]]\nData checked and summarized.\n', 'utf8')
-
-    const exec = {
-      callId: brandString<ToolCallId>('call-edit'),
-      name: 'bash',
-      arguments: { command: 'python3 compact.py' },
-      agent,
-      signal: new AbortController().signal,
-      token: Symbol('exec'),
-    } as unknown as ToolExecution
-    const result: ToolExecutionResult = {
-      isError: false,
-      value: { stdout: '' },
-      content: [{ type: 'text', text: '' }],
+    if (trigger === 'manual') {
+      const result = await clm.compactNow(agent, signal)
+      expect(result?.shadowedSeqs).toContain(resultSeq)
+    } else {
+      await ctx.waterfall('agent/pre-step', {
+        agent, messages: [], turn: 1, step: 2, signal, modelSelection: { provider: 'mock', model: 'mock-model' },
+      }, async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [] }))
     }
+    const messages = session.deriveMessages()
+    expect(messages.map(message => message.role)).toEqual(['system', 'user', 'user'])
+    const checkpoint = messages.at(-1)!
+    expect(checkpoint.source.kind).toBe('compact-checkpoint')
+    expect(checkpoint.content).toEqual([{ type: 'text', text: expect.stringContaining(`"resultSeq":${resultSeq}`) }])
 
-    const postDecision = await ctx.waterfall(
-      'tools/post-execute',
-      exec,
-      result,
-      async (): Promise<PostToolDecision> => ({ kind: 'accept' }),
-    )
+    const seqAfterFold = session.seq
+    const { results } = await ctx.tools.execute({ agent, signal, calls: [{
+      type: 'tool-call', name: 'clm_read_tool_output', id: brandString<ToolCallId>('call-read'),
+      arguments: JSON.stringify({ resultSeq }),
+    }] })
+    expect(results).toHaveLength(1)
+    const read = results[0]!.result
+    expect(read.isError).toBe(false)
+    const content = read.content[0]
+    expect(content?.type).toBe('text')
+    if (content?.type !== 'text') throw new Error('Expected a text readback')
+    const page = JSON.parse(content.text)
+    expect(page).toMatchObject({ tool: 'bash', callId: 'call-log', resultSeq, offset: 0, isError: false })
+    expect(page.nextOffset).toBeGreaterThan(0)
+    expect(page.text).toBe(output.slice(0, page.nextOffset))
+    await clm.refreshMirror(agent)
+    expect(clm.syncFromMirror(session, tmp).status).toBe('unchanged')
+    expect(session.seq).toBe(seqAfterFold)
+  })
 
-    expect(postDecision.kind).toBe('accept')
-    expect(postDecision.additionalContexts?.length).toBe(1)
-    const feedbackText = postDecision.additionalContexts?.[0]?.content
-      .map(b => (b.type === 'text' ? b.text : ''))
-      .join('\n')
-    expect(feedbackText).toContain('Edit synced')
-    expect(feedbackText).toContain('[CLM context:')
+  it('preserves a long tool exchange when this agent cannot execute the checkpoint reader', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-clm-int-'))
+    tmpDirs.push(tmp)
+    const { ctx, session, agent, clm } = await createTestHarness(tmp)
+    contexts.push(ctx)
+    appendSystemPrompt(session, 'System')
+    appendUserText(session, 'Inspect a log')
+    appendToolExchange(session, 1, 'call-log', 'cat log.txt', 'log entry\n'.repeat(1600), '')
+    const originalNodes = [...session.surface.nodes]
+    const originalSeq = session.seq
+    const executable = ToolsService.prototype.executable
+    const mask = vi.spyOn(ToolsService.prototype, 'executable').mockImplementation(function (this: ToolsService, name, scope, toolSet) {
+      if (name === 'clm_read_tool_output' && scope === agent) return undefined
+      return executable.call(this, name, scope, toolSet)
+    })
+    try {
+      expect(await clm.compactNow(agent, new AbortController().signal)).toBeNull()
+      expect(session.seq).toBe(originalSeq)
+      expect(session.surface.nodes).toEqual(originalNodes)
+    } finally {
+      mask.mockRestore()
+    }
+  })
+
+  it('continues the step and keeps a readable manual checkpoint when mirror export is unavailable', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-clm-int-'))
+    tmpDirs.push(tmp)
+    fs.writeFileSync(path.join(tmp, 'occupied'), 'existing file')
+    const { ctx, session, agent, clm } = await createTestHarness(tmp, { mirrorDir: 'occupied' })
+    contexts.push(ctx)
+    appendSystemPrompt(session, 'System')
+    appendUserText(session, 'Inspect a log')
+    const output = 'log entry\n'.repeat(1600)
+    const resultSeq = appendToolExchange(session, 1, 'call-log', 'cat log.txt', output, '')
+    const signal = new AbortController().signal
+    const decision = await ctx.waterfall('agent/pre-step', {
+      agent, messages: [], turn: 1, step: 2, signal, modelSelection: { provider: 'mock', model: 'mock-model' },
+    }, async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [] }))
+    expect(decision.kind).toBe('enter')
+    expect(session.surface.nodes.at(-1)).toBe(resultSeq)
+    expect(clm.syncFromMirror(session, tmp).status).toBe('unavailable')
+
+    const folded = await clm.compactNow(agent, signal)
+    expect(folded?.shadowedSeqs).toContain(resultSeq)
+    const { results } = await ctx.tools.execute({ agent, signal, calls: [{
+      type: 'tool-call', name: 'clm_read_tool_output', id: brandString<ToolCallId>('call-read'),
+      arguments: JSON.stringify({ resultSeq }),
+    }] })
+    expect(results[0]?.result.isError).toBe(false)
+    expect(results[0]?.result).toMatchObject({ value: { resultSeq, text: expect.stringContaining('log entry\n') } })
+  })
+
+  it.each([64000, 0])('leaves eligible results intact at low or unknown pressure (budget %i)', async budget => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-clm-int-'))
+    tmpDirs.push(tmp)
+    const { ctx, session, agent } = await createTestHarness(tmp, { contextBudgetTokens: budget, reserveTokens: 0 })
+    contexts.push(ctx)
+    appendSystemPrompt(session, 'System')
+    appendUserText(session, 'Inspect the log')
+    const resultSeq = appendToolExchange(session, 1, 'call-log', 'cat log.txt', 'log entry\n'.repeat(1600), '')
+    const beforeSeq = session.seq
+    await ctx.waterfall('agent/pre-step', {
+      agent, messages: [], turn: 1, step: 2, signal: new AbortController().signal,
+      modelSelection: { provider: 'mock', model: 'mock-model' },
+    }, async (): Promise<PreStepDecision> => ({ kind: 'enter', messages: [] }))
+    expect(session.seq).toBe(beforeSeq)
+    expect(session.surface.nodes.at(-1)).toBe(resultSeq)
+    expect(session.deriveMessages().at(-1)?.role).toBe('tool')
   })
 
   it('recovers from CONTEXT_WINDOW_EXCEEDED via overflow fallback and respects retry cap', async () => {
@@ -449,7 +490,7 @@ describe('ClmCompactionEngine integration with real DeepSeek Harness services', 
     expect(foldSurface(session.snapshotEvents()).nodes).toEqual([...session.surface.nodes])
   })
 
-  it('excludes an in-flight unanswered tool-call tail from mirror edits to preserve tool pairing', async () => {
+  it('excludes an unanswered tool-call tail from the mirror', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-clm-int-'))
     tmpDirs.push(tmp)
     const { ctx, clm, session, agent } = await createTestHarness(tmp, {
@@ -483,12 +524,6 @@ describe('ClmCompactionEngine integration with real DeepSeek Harness services', 
     const snap = await clm.refreshMirror(agent)
     expect(snap.turns).toHaveLength(2)
     expect(snap.turns.some(t => t.seq === inflightEv.seq)).toBe(false)
-
-    // Editing the earlier turns while the in-flight tool call is still open succeeds cleanly.
-    const { location } = clm.inspectSession(session)
-    fs.writeFileSync(location.absolutePath, '[[CTX_TURN 1 role=notes]]\nCompact summary of big.txt\n', 'utf8')
-    const outcome = clm.syncFromMirror(session, tmp)
-    expect(outcome.status).toBe('applied')
 
     // The in-flight assistant message remains untouched at the surface tail!
     expect(session.surface.nodes.at(-1)).toBe(inflightEv.seq)

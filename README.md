@@ -14,15 +14,12 @@
 
 ## Features
 
-- **Context as a File**: Mirrors each session's editable live context to `.dsh/clm/LIVE_CTX_<sessionId>.txt` using `[[CTX_TURN N role=...]]` headers (with an automatic local `.gitignore` so your repository stays clean).
-- **Direct Model Agency**: Replaces fixed automatic summarization (`compaction-basic`) with `ClmCompactionEngine` (`ctx.compaction`), letting the model prune stale outputs, offload large payloads, create custom note blocks (e.g. `role=notes`), or maintain compact working state via ordinary shell/file tools.
-- **Prefix-Preserving Minimal Diff Sync**:
-  - Single `tool/result` edits perform a 1-to-1 in-place surface replacement without disturbing the paired `assistant/message`.
-  - Multi-turn edits preserve the longest untouched leading prefix and trailing suffix (maximizing KV cache reuse), automatically align boundaries to tool-call/tool-result balance, and protect in-flight unanswered tool calls.
-- **Non-Destructive & Replay-Safe**: Built purely on DeepSeek Harness's standard append-only log and surface replacement events (`compaction/prune`, `user/message`, `tool/result`), so your full transcript, Web UI history, and replay stay 100% intact even if the plugin is later removed.
-- **Edit Gate (`fit` / `shrink`) & Escalating Nudges**: Guards against accidental context inflation (with automatic file rollback) and attaches compact token gauges and re-arming threshold reminders.
-- **In-Context Steering (`/clm steer`)**: Change the agent's context-management policy on the fly with a single natural-language instruction.
-- **Overflow Safety Net**: Automatically recovers from `CONTEXT_WINDOW_EXCEEDED` errors via balanced fallback pruning.
+- **Session mirror.** Inspect the active history in `.dsh/clm/LIVE_CTX_<sessionId>.txt`. Turn headers identify each role. CLM exports the mirror from the session and restores it when an external edit is detected.
+- **Recoverable tool output.** Under context pressure or on `/compact`, the host selects the eligible tool exchange with the largest estimated savings. It replaces the completed call and its plain-text result with a checkpoint containing the tool name, call ID, status and original result event number. The agent can use `clm_read_tool_output` to read that result in pages from the same session.
+- **Token pressure and steering.** Token gauges and threshold reminders help the agent manage its budget. Use `/clm steer` to adjust its context-management instructions during a session.
+- **Overflow recovery.** When the provider reports `CONTEXT_WINDOW_EXCEEDED`, CLM can compact older history and retry.
+
+**Upgrading from an editable mirror.** Move any notes you want to keep to a separate project file before upgrading. Shell scripts and editor integrations that wrote the mirror must use the host's compaction operations to change active history. The mirror remains a plaintext copy inside the configured directory. Existing sessions keep their history, including edits accepted by an earlier version. Start a new session when you need a history built entirely under the new policy.
 
 ## Installation
 
@@ -50,12 +47,12 @@ Enabling the bundle automatically disables `compaction-basic` and mounts `dsh-pl
 
 | Command | Description |
 | --- | --- |
-| `/clm` or `/clm status` | Show mirror path, token pressure, edit gate, edit stats, and active steering policy |
+| `/clm` or `/clm status` | Show the mirror path, token pressure, session statistics and active steering policy |
 | `/clm steer <instruction>` | Set a live natural-language context-management policy for the current session |
 | `/clm steer --clear` | Clear the session steering policy |
-| `/clm sync` | Sync manual edits made to the mirror file immediately |
+| `/clm sync` | Check the mirror and restore external changes from the active session |
 | `/clm refresh` | Force re-render the mirror file from the current live surface |
-| `/compact` | Sync pending mirror edits (or refresh the mirror file) |
+| `/compact` | Fold one eligible tool exchange if it saves at least 256 estimated tokens |
 
 ## Configuration
 
@@ -64,12 +61,12 @@ Configure under the `clm` entry in your profile's `cordis.patch.yml` (or via the
 | Option | Default | Description |
 | --- | --- | --- |
 | `mirrorDir` | `".dsh/clm"` | Directory for mirrored context files (relative to workspace `cwd` or absolute) |
-| `protectInitialUser` | `true` | Pin both the system prompt and the first human prompt outside the editable file |
-| `editGate` | `"fit"` | `"fit"` (accept edits fitting budget) or `"shrink"` (strictly require reduction) |
+| `protectInitialUser` | `true` | Exclude the system prompt and initial user task from the exported history |
+| `editGate` | `"fit"` | Legacy setting. Both values (`"fit"` and `"shrink"`) keep the mirror export-only |
 | `contextBudgetTokens` | `0` | Explicit token budget (`0` = auto-detect from active model's context window) |
 | `reserveTokens` | `2048` | Output reserve tokens subtracted from context budget |
 | `nudgeRatios` | `[0.5, 0.75, 0.9]` | One-shot reminder thresholds (auto re-armed after shrinking below threshold) |
-| `urgentRatio` | `0.85` | Persistent per-turn urgent reminder threshold (`0` disables) |
+| `urgentRatio` | `0.85` | Fraction of the effective budget at which urgent reminders and automatic tool folding begin. With `0`, urgent reminders stop and folding begins at the full effective budget. |
 | `overflowFallback` | `true` | Enable automatic balanced recovery on `CONTEXT_WINDOW_EXCEEDED` |
 | `maxOverflowRetries` | `3` | Maximum consecutive overflow fallback retries per turn |
 | `steeringInstruction` | `""` | Default natural-language In-Context Steering policy |

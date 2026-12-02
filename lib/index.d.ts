@@ -1,11 +1,8 @@
 /**
  * Context Language Model (CLM) plugin for DeepSeek Harness.
  *
- * Mirrors each session's editable live context to a file on disk so the model
- * can natively inspect, edit, prune, and reorganize its own context using
- * ordinary shell/code tools — implementing "Context as a File" from
- * Context Language Models (Shao et al., 2026) over DeepSeek Harness's
- * append-only event log and surface replacement architecture.
+ * Exports a session's live context for inspection and folds eligible tool output
+ * directly from the host's append-only event log.
  *
  * @module dsh-plugin-clm
  */
@@ -45,13 +42,15 @@ declare module '@deepseek-ai/dsh-llm' {
     }
 }
 export interface ClmSessionStats {
+    /** @deprecated Disk edits are never applied. */
     editsApplied: number;
     editsRejected: number;
+    /** @deprecated Savings from the former disk-edit path. */
     tokensSaved: number;
     overflowRecoveries: number;
 }
 export interface MirrorSyncOutcome {
-    readonly status: 'unchanged' | 'applied' | 'rejected';
+    readonly status: 'unchanged' | 'applied' | 'rejected' | 'unavailable';
     readonly note?: string;
     readonly beforeTokens?: number;
     readonly afterTokens?: number;
@@ -70,14 +69,14 @@ interface SessionClmState {
  * CLM Compaction Engine for DeepSeek Harness.
  *
  * Replaces fixed summary compaction (`compaction-basic`) as `ctx.compaction`
- * while letting the model directly edit its mirrored context file.
+ * and projects the resulting active history to an inspection-only file.
  */
 export declare class ClmCompactionEngine extends CompactionEngine {
     static readonly inject: string[];
     static readonly Config: import("@deepseek-ai/schemastery").default<ClmConfig>;
     readonly config: ResolvedClmConfig;
     private readonly sessionStates;
-    private readonly overflowAgents;
+    private readonly outputReader;
     constructor(ctx: Context, config?: ClmConfig);
     /** Inspect or initialize per-session CLM state. */
     getSessionState(session: Session, cwdHint?: string): SessionClmState;
@@ -90,33 +89,19 @@ export declare class ClmCompactionEngine extends CompactionEngine {
         readonly steering: string;
         readonly budget: BudgetSnapshot;
     };
-    /**
-     * Re-render the current balanced editable surface of `session` to its mirror file.
-     */
+    /** Refresh the file from the current session, including after a restart. */
     refreshMirror(agent: Agent, signal?: AbortSignal): Promise<EditableSurfaceSnapshot>;
-    /**
-     * Check whether the model (or user) modified the mirror file and, if valid,
-     * commit the minimal prefix-preserving surface replacement to `session`.
-     */
+    /** Compatibility entry point. Disk bytes can never become session events. */
     syncFromMirror(session: Session, cwdHint?: string): MirrorSyncOutcome;
-    /**
-     * Automatic pressure handler required by `CompactionEngine`.
-     * Under CLM, normal pressure is delegated to the model via mirror edits;
-     * only confirmed `context-overflow` triggers emergency fallback pruning.
-     */
+    private _exportMirror;
     compactIfNeeded(agent: CompactionAgentContext, trigger: CompactionTrigger, signal: AbortSignal): Promise<CompactionResult | null>;
-    /**
-     * Explicit `/compact` handler required by `CompactionEngine`.
-     * Applies any pending edits in the mirror file; if none exist, performs a
-     * clean checkpoint pass only when asked on an idle session with sufficient history.
-     */
     compactNow(agent: ManualCompactAgentContext, signal: AbortSignal, sourceCommandId?: CommandInvocation['commandId']): Promise<CompactionResult | null>;
+    private _foldOne;
+    private _recoverOverflow;
     /**
      * Explicitly compact a caller-specified balanced surface span (required by `CompactionEngine`).
      */
     compactRegion(start: SessionSeq, end: SessionSeq, agent: CompactionAgentContext, signal?: AbortSignal): Promise<CompactionResult>;
-    private _applyToolResultRewrite;
-    private _applySpanReplace;
     /**
      * Emergency fallback when an upstream provider returns `CONTEXT_WINDOW_EXCEEDED`:
      * shadows the oldest balanced half of the editable surface so the session can

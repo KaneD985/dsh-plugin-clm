@@ -3,6 +3,7 @@
  */
 
 import fs from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { sha256Hex } from './context-string.js'
 
@@ -66,9 +67,42 @@ export function ensureMirrorDirectory(directory: string): void {
 /** Atomically write the mirror file to prevent partial reads by concurrent tools. */
 export function writeMirrorFile(location: MirrorFileLocation, content: string): void {
   ensureMirrorDirectory(location.directory)
-  const tmpPath = `${location.absolutePath}.tmp.${process.pid}.${Date.now()}`
-  fs.writeFileSync(tmpPath, content, 'utf8')
-  fs.renameSync(tmpPath, location.absolutePath)
+  const tmpPath = `${location.absolutePath}.tmp.${randomUUID()}`
+  fs.writeFileSync(tmpPath, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+  try {
+    fs.renameSync(tmpPath, location.absolutePath)
+  } finally {
+    fs.rmSync(tmpPath, { force: true })
+  }
+}
+
+/** Compare with host bytes using bounded reads. Disk content never enters the session. */
+export function compareMirrorFile(location: MirrorFileLocation, text: string): 'equal' | 'different' | 'missing' {
+  let fd: number | undefined
+  try {
+    const size = Buffer.byteLength(text)
+    const stat = fs.lstatSync(location.absolutePath)
+    if (!stat.isFile() || stat.size !== size) return 'different'
+    fd = fs.openSync(location.absolutePath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0))
+    const opened = fs.fstatSync(fd)
+    if (!opened.isFile() || opened.size !== size) return 'different'
+    const expected = Buffer.from(text)
+    const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, size))
+    let offset = 0
+    while (offset < size) {
+      const length = fs.readSync(fd, chunk, 0, Math.min(size - offset, chunk.length), offset)
+      if (length === 0 || !chunk.subarray(0, length).equals(expected.subarray(offset, offset + length))) return 'different'
+      offset += length
+    }
+    return 'equal'
+  } catch (error: unknown) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') return 'missing'
+    if (code === 'ELOOP') return 'different'
+    throw error
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd)
+  }
 }
 
 /** Read current mirror file content and hash, or null if absent. */

@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-clm",
   "version": "0.1.0",
-  "description": "Context Language Model (CLM) plugin for DeepSeek Harness — inspired by facebookresearch/context-language-models, mirrors live context to a file so the agent can natively edit, prune, and organize its own context.",
+  "description": "Context Language Model (CLM) plugin for DeepSeek Harness with an inspection mirror and recoverable, host-managed tool output compaction.",
   "author": "Kane Deng <https://github.com/KaneD985>",
   "homepage": "https://github.com/KaneD985/dsh-plugin-clm#readme",
   "repository": {

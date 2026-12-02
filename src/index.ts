@@ -1,11 +1,8 @@
 /**
  * Context Language Model (CLM) plugin for DeepSeek Harness.
  *
- * Mirrors each session's editable live context to a file on disk so the model
- * can natively inspect, edit, prune, and reorganize its own context using
- * ordinary shell/code tools — implementing "Context as a File" from
- * Context Language Models (Shao et al., 2026) over DeepSeek Harness's
- * append-only event log and surface replacement architecture.
+ * Exports a session's live context for inspection and folds eligible tool output
+ * directly from the host's append-only event log.
  *
  * @module dsh-plugin-clm
  */
@@ -26,10 +23,9 @@ import {
   CONTEXT_WINDOW_EXCEEDED_CODE,
   boundContextSummary,
   createUserMessage,
-  freezeMessage,
 } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
-import type { Session, SessionSeq, ToolResultMessage } from '@deepseek-ai/dsh-session'
+import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { PostToolDecision, ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-token-meter'
@@ -50,12 +46,14 @@ import type { EditableSurfaceSnapshot, ParsedSection, RenderedTurn, SurfaceSyncP
 import { evaluateEditGate } from './edit-gate.js'
 import type { EditGateInput, EditGateResult } from './edit-gate.js'
 import {
+  compareMirrorFile,
   readMirrorFile,
   removeMirrorFile,
   resolveMirrorLocation,
   writeMirrorFile,
 } from './mirror.js'
 import type { MirrorFileLocation } from './mirror.js'
+import { foldToolOutput, registerToolOutputTools } from './tool-output.js'
 import { buildClmSystemPromptSection } from './prompt.js'
 
 export {
@@ -107,14 +105,16 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 export interface ClmSessionStats {
+  /** @deprecated Disk edits are never applied. */
   editsApplied: number
   editsRejected: number
+  /** @deprecated Savings from the former disk-edit path. */
   tokensSaved: number
   overflowRecoveries: number
 }
 
 export interface MirrorSyncOutcome {
-  readonly status: 'unchanged' | 'applied' | 'rejected'
+  readonly status: 'unchanged' | 'applied' | 'rejected' | 'unavailable'
   readonly note?: string
   readonly beforeTokens?: number
   readonly afterTokens?: number
@@ -154,7 +154,7 @@ function makeNoticeMessage(
  * CLM Compaction Engine for DeepSeek Harness.
  *
  * Replaces fixed summary compaction (`compaction-basic`) as `ctx.compaction`
- * while letting the model directly edit its mirrored context file.
+ * and projects the resulting active history to an inspection-only file.
  */
 export class ClmCompactionEngine extends CompactionEngine {
   static readonly inject = [
@@ -170,11 +170,12 @@ export class ClmCompactionEngine extends CompactionEngine {
 
   readonly config: ResolvedClmConfig
   private readonly sessionStates = new WeakMap<Session, SessionClmState>()
-  private readonly overflowAgents = new WeakMap<Session, Agent>()
+  private readonly outputReader: ReturnType<typeof registerToolOutputTools>
 
   constructor(ctx: Context, config: ClmConfig = {}) {
     super(ctx)
     this.config = resolveClmConfig(config)
+    this.outputReader = registerToolOutputTools(ctx)
     this._registerSystemPrompt()
     this._registerLifecycleHooks()
     this._registerCommands()
@@ -183,6 +184,7 @@ export class ClmCompactionEngine extends CompactionEngine {
   /** Inspect or initialize per-session CLM state. */
   getSessionState(session: Session, cwdHint?: string): SessionClmState {
     let state = this.sessionStates.get(session)
+    if (state !== undefined && cwdHint === undefined) return state
     const cwd = cwdHint ?? session.header?.cwd ?? process.cwd()
     const location = resolveMirrorLocation(cwd, this.config.mirrorDir, String(session.id))
     if (state === undefined) {
@@ -202,6 +204,7 @@ export class ClmCompactionEngine extends CompactionEngine {
       this.sessionStates.set(session, state)
     } else if (state.location.absolutePath !== location.absolutePath) {
       state.location = location
+      state.snapshot = null
     }
     return state
   }
@@ -237,63 +240,47 @@ export class ClmCompactionEngine extends CompactionEngine {
     }
   }
 
-  /**
-   * Re-render the current balanced editable surface of `session` to its mirror file.
-   */
+  /** Refresh the file from the current session, including after a restart. */
   async refreshMirror(agent: Agent, signal?: AbortSignal): Promise<EditableSurfaceSnapshot> {
     const cwd = await this._resolveWorkingDirectory(agent, signal)
     const state = this.getSessionState(agent.session, cwd)
-    const nextSnapshot = renderEditableSurface(agent.session, {
-      protectInitialUser: this.config.protectInitialUser,
-    })
-
-    const onDisk = readMirrorFile(state.location)
-    if (onDisk === null || onDisk.sha256 !== nextSnapshot.sha256) {
-      writeMirrorFile(state.location, nextSnapshot.text)
-    }
-    state.snapshot = nextSnapshot
-    return nextSnapshot
+    return this._exportMirror(agent.session, state).snapshot
   }
 
-  /**
-   * Check whether the model (or user) modified the mirror file and, if valid,
-   * commit the minimal prefix-preserving surface replacement to `session`.
-   */
+  /** Compatibility entry point. Disk bytes can never become session events. */
   syncFromMirror(session: Session, cwdHint?: string): MirrorSyncOutcome {
     const state = this.getSessionState(session, cwdHint)
-    if (state.snapshot === null) {
-      return { status: 'unchanged' }
+    try {
+      const { rejected } = this._exportMirror(session, state)
+      if (!rejected) return { status: 'unchanged' }
+      return { status: 'rejected', note: 'CLM restored the read-only mirror from the current session.' }
+    } catch (error: unknown) {
+      const code = (error as NodeJS.ErrnoException)?.code
+      if (typeof code !== 'string' || !(error as NodeJS.ErrnoException).syscall) throw error
+      this.ctx.logger.warn(`clm: mirror export unavailable (${code})`)
+      return { status: 'unavailable', note: 'CLM could not refresh the inspection mirror.' }
     }
-
-    const onDisk = readMirrorFile(state.location)
-    if (onDisk === null || onDisk.sha256 === state.snapshot.sha256) {
-      return { status: 'unchanged' }
-    }
-
-    const plan = planSurfaceSync(state.snapshot, onDisk.text, session)
-    if (plan.kind === 'noop') {
-      return { status: 'unchanged' }
-    }
-
-    const measurement = this.ctx.tokenMeter.measure(session)
-    const beforeTotalTokens = measurement.totalTokens
-    const pressure = this.ctx.tokenMeter.contextPressure(session)
-    const rawBudget = this.config.contextBudgetTokens > 0
-      ? this.config.contextBudgetTokens
-      : (pressure.contextWindow ?? 0)
-    const effectiveLimitTokens = rawBudget > 0 ? Math.max(1, rawBudget - this.config.reserveTokens) : 0
-
-    if (plan.kind === 'tool-result-rewrite') {
-      return this._applyToolResultRewrite(session, state, plan, beforeTotalTokens, effectiveLimitTokens)
-    }
-    return this._applySpanReplace(session, state, plan, beforeTotalTokens, effectiveLimitTokens)
   }
 
-  /**
-   * Automatic pressure handler required by `CompactionEngine`.
-   * Under CLM, normal pressure is delegated to the model via mirror edits;
-   * only confirmed `context-overflow` triggers emergency fallback pruning.
-   */
+  private _exportMirror(session: Session, state: SessionClmState) {
+    const previous = state.snapshot
+    const surface = session.surface
+    const snapshot = previous !== null && previous.contentGeneration === surface.contentGeneration
+      && previous.editableEndExclusive === surface.nodes.length
+      ? previous
+      : renderEditableSurface(session, { protectInitialUser: this.config.protectInitialUser })
+
+    const baseline = previous ?? snapshot
+    const comparison = compareMirrorFile(state.location, baseline.text)
+    const rejected = previous !== null && comparison === 'different'
+    if (comparison !== 'equal' || snapshot.sha256 !== baseline.sha256) {
+      writeMirrorFile(state.location, snapshot.text)
+    }
+    state.snapshot = snapshot
+    if (rejected) state.stats.editsRejected += 1
+    return { snapshot, rejected }
+  }
+
   override async compactIfNeeded(
     agent: CompactionAgentContext,
     trigger: CompactionTrigger,
@@ -301,19 +288,16 @@ export class ClmCompactionEngine extends CompactionEngine {
   ): Promise<CompactionResult | null> {
     if (signal.aborted) return null
     if (trigger === 'pressure') {
-      return null
+      const window = this.config.contextBudgetTokens || this.ctx.tokenMeter.contextPressure(agent.session).contextWindow
+      if (!window) return null
+      const threshold = Math.max(1, window - this.config.reserveTokens) * (this.config.urgentRatio || 1)
+      if (this._estimateCurrentTokens(agent.session) < threshold) return null
+      return this._foldOne(agent)
     }
-    if (!this.config.overflowFallback) {
-      return null
-    }
-    return this._performOverflowFallback(agent.session)
+    if (!this.config.overflowFallback) return null
+    return this._recoverOverflow(agent)
   }
 
-  /**
-   * Explicit `/compact` handler required by `CompactionEngine`.
-   * Applies any pending edits in the mirror file; if none exist, performs a
-   * clean checkpoint pass only when asked on an idle session with sufficient history.
-   */
   override async compactNow(
     agent: ManualCompactAgentContext,
     signal: AbortSignal,
@@ -321,43 +305,26 @@ export class ClmCompactionEngine extends CompactionEngine {
   ): Promise<CompactionResult | null> {
     return agent.runMaintenance(async (maintenanceSignal) => {
       if (signal.aborted || maintenanceSignal.aborted) return null
-
-      // First try syncing any edits already written to the mirror file.
-      const sync = this.syncFromMirror(agent.session)
-      if (sync.status === 'applied' && sync.shadowedSeqs && sync.shadowedSeqs.length > 0) {
-        const state = this.getSessionState(agent.session)
-        const nextSnapshot = renderEditableSurface(agent.session, {
-          protectInitialUser: this.config.protectInitialUser,
-        })
-        writeMirrorFile(state.location, nextSnapshot.text)
-        state.snapshot = nextSnapshot
-
-        const startSeq = sync.shadowedSeqs[0]!
-        const endSeq = sync.shadowedSeqs[sync.shadowedSeqs.length - 1]!
-        const compactionId = brandString<CompactionId>(randomUUID())
-        const saved = Math.max(0, (sync.beforeTokens ?? 0) - (sync.afterTokens ?? 0))
-        return {
-          compactionId,
-          ...sourceCommandId === undefined ? {} : { sourceCommandId },
-          startSeq,
-          summarySeq: endSeq,
-          endSeq,
-          summary: [{ type: 'text', text: sync.note ?? 'Applied CLM mirror edits.' }],
-          shadowedRange: { start: startSeq, end: endSeq },
-          shadowedSeqs: [...sync.shadowedSeqs],
-          shadowedTokenCount: saved,
-        }
-      }
-
-      // Otherwise refresh mirror and queue a gentle reminder for the next turn.
-      const state = this.getSessionState(agent.session)
-      const refreshed = renderEditableSurface(agent.session, {
-        protectInitialUser: this.config.protectInitialUser,
-      })
-      writeMirrorFile(state.location, refreshed.text)
-      state.snapshot = refreshed
-      return null
+      const folded = this._foldOne(agent, sourceCommandId)
+      if (folded === null) this.syncFromMirror(agent.session)
+      return folded
     })
+  }
+
+  private _foldOne(agent: CompactionAgentContext, sourceCommandId?: CommandInvocation['commandId']): CompactionResult | null {
+    if (this.ctx.tools.executable(this.outputReader.name, agent) !== this.outputReader) return null
+    const { session } = agent
+    const protectCount = computeProtectCount(session, this.config.protectInitialUser)
+    const result = foldToolOutput(this.ctx, session, protectCount, sourceCommandId)
+    if (result !== null) this.syncFromMirror(session)
+    return result
+  }
+
+  private _recoverOverflow(agent: CompactionAgentContext): CompactionResult | null {
+    const { session } = agent
+    const result = this._foldOne(agent) ?? this._performOverflowFallback(session)
+    if (result !== null) this.getSessionState(session).stats.overflowRecoveries += 1
+    return result
   }
 
   /**
@@ -377,9 +344,8 @@ export class ClmCompactionEngine extends CompactionEngine {
     if (startIdx === -1 || endIdx === -1 || startIdx > endIdx) {
       throw new Error(`clm compactRegion: invalid surface range ${start}..${end}`)
     }
-    // oxlint-disable-next-line typescript/no-deprecated
-    if (startIdx === 0 && session.eventAt(nodes[0]!)?.type === 'system/message') {
-      throw new Error('clm compactRegion: cannot compact protected system head at surface node 0')
+    if (startIdx < computeProtectCount(session, this.config.protectInitialUser)) {
+      throw new Error('clm compactRegion: cannot compact the protected session prefix')
     }
     if (!toolPairingBalancedBefore(session, start) || !toolPairingBalancedAfter(session, end)) {
       throw new Error(`clm compactRegion: surface range ${start}..${end} is not tool-pairing balanced`)
@@ -420,11 +386,7 @@ export class ClmCompactionEngine extends CompactionEngine {
     })
     const endEvent = session.append('compaction/end', { compactionId, turn: null })
 
-    const refreshed = renderEditableSurface(session, {
-      protectInitialUser: this.config.protectInitialUser,
-    })
-    writeMirrorFile(state.location, refreshed.text)
-    state.snapshot = refreshed
+    this.syncFromMirror(session)
 
     return {
       compactionId,
@@ -435,176 +397,6 @@ export class ClmCompactionEngine extends CompactionEngine {
       shadowedRange: { start, end },
       shadowedSeqs: [...shadowedSeqs],
       shadowedTokenCount,
-    }
-  }
-
-  private _applyToolResultRewrite(
-    session: Session,
-    state: SessionClmState,
-    plan: Extract<SurfaceSyncPlan, { kind: 'tool-result-rewrite' }>,
-    beforeTotalTokens: number,
-    effectiveLimitTokens: number,
-  ): MirrorSyncOutcome {
-    // oxlint-disable-next-line typescript/no-deprecated
-    const originalEvent = session.eventAt(plan.seq)
-    if (originalEvent?.type !== 'tool/result') {
-      return { status: 'unchanged' }
-    }
-    const originalMsg = session.deriveEventMessage(originalEvent) as ToolResultMessage
-    const beforeSpanTokens = this.ctx.tokenMeter.estimateMessage(originalMsg)
-    const replacementContent: ContentBlock[] = [{ type: 'text', text: plan.newText }]
-    const replacementMsg = freezeMessage<ToolResultMessage>({
-      ...originalMsg,
-      content: replacementContent,
-    })
-    const afterSpanTokens = this.ctx.tokenMeter.estimateMessage(replacementMsg)
-    const afterTotalTokens = Math.max(0, beforeTotalTokens - beforeSpanTokens + afterSpanTokens)
-
-    const gate = evaluateEditGate({
-      mode: this.config.editGate,
-      effectiveLimitTokens,
-      beforeTotalTokens,
-      afterTotalTokens,
-      beforeSpanTokens,
-      afterSpanTokens,
-      fileName: state.location.fileName,
-    })
-
-    if (!gate.accepted) {
-      // Revert mirror file back to last valid snapshot.
-      if (state.snapshot !== null) {
-        writeMirrorFile(state.location, state.snapshot.text)
-      }
-      state.stats.editsRejected += 1
-      return {
-        status: 'rejected',
-        note: gate.note,
-        beforeTokens: beforeTotalTokens,
-        afterTokens: afterTotalTokens,
-        plan,
-      }
-    }
-
-    // Shadow-price protocol: synchronously pair `compaction/prune` with replacement.
-    session.append('compaction/prune', {
-      shadowedRange: { start: plan.seq, end: plan.seq },
-      shadowedSeqs: [plan.seq],
-      shadowedTokenCount: beforeSpanTokens,
-    })
-    session.append('tool/result', {
-      ...originalEvent.data,
-      message: replacementMsg,
-    }, {
-      surfaceOp: { op: 'replace', startSeq: plan.seq, endSeq: plan.seq },
-      sourceEventSeqs: [plan.seq],
-    })
-
-    state.stats.editsApplied += 1
-    state.stats.tokensSaved += Math.max(0, beforeSpanTokens - afterSpanTokens)
-
-    const updated = renderEditableSurface(session, {
-      protectInitialUser: this.config.protectInitialUser,
-    })
-    writeMirrorFile(state.location, updated.text)
-    state.snapshot = updated
-
-    this.ctx.logger.info(
-      `clm: in-place tool/result edit on seq ${plan.seq} (~${beforeTotalTokens} -> ~${afterTotalTokens} tokens)`,
-    )
-
-    return {
-      status: 'applied',
-      note: gate.note,
-      beforeTokens: beforeTotalTokens,
-      afterTokens: afterTotalTokens,
-      shadowedSeqs: [plan.seq],
-      plan,
-    }
-  }
-
-  private _applySpanReplace(
-    session: Session,
-    state: SessionClmState,
-    plan: Extract<SurfaceSyncPlan, { kind: 'span-replace' }>,
-    beforeTotalTokens: number,
-    effectiveLimitTokens: number,
-  ): MirrorSyncOutcome {
-    let beforeSpanTokens = 0
-    for (const seq of plan.shadowedSeqs) {
-      // oxlint-disable-next-line typescript/no-deprecated
-      const ev = session.eventAt(seq)
-      if (ev === undefined) continue
-      const msg = session.deriveEventMessage(ev)
-      if (msg !== null) {
-        beforeSpanTokens += this.ctx.tokenMeter.estimateMessage(msg)
-      }
-    }
-
-    const summary = `CLM context edit (${plan.shadowedSeqs.length} turns)`
-    const replacementMsg = makeNoticeMessage('clm-edit', summary, plan.replacementText)
-    const afterSpanTokens = this.ctx.tokenMeter.estimateMessage(replacementMsg)
-    const afterTotalTokens = Math.max(0, beforeTotalTokens - beforeSpanTokens + afterSpanTokens)
-
-    const gate = evaluateEditGate({
-      mode: this.config.editGate,
-      effectiveLimitTokens,
-      beforeTotalTokens,
-      afterTotalTokens,
-      beforeSpanTokens,
-      afterSpanTokens,
-      fileName: state.location.fileName,
-    })
-
-    if (!gate.accepted) {
-      if (state.snapshot !== null) {
-        writeMirrorFile(state.location, state.snapshot.text)
-      }
-      state.stats.editsRejected += 1
-      return {
-        status: 'rejected',
-        note: gate.note,
-        beforeTokens: beforeTotalTokens,
-        afterTokens: afterTotalTokens,
-        plan,
-      }
-    }
-
-    const finalSummary = `CLM edit: ~${fmt(beforeTotalTokens)} -> ${fmt(afterTotalTokens)} tokens (preserved ${plan.preservedPrefixTurns} prefix turns)`
-    const committedMsg = makeNoticeMessage('clm-edit', finalSummary, plan.replacementText)
-
-    // Shadow-price protocol: synchronously pair `compaction/prune` with surface `replace`.
-    session.append('compaction/prune', {
-      shadowedRange: { start: plan.startSeq, end: plan.endSeq },
-      shadowedSeqs: [...plan.shadowedSeqs],
-      shadowedTokenCount: beforeSpanTokens,
-    })
-    session.append('user/message', committedMsg, {
-      surfaceOp: { op: 'replace', startSeq: plan.startSeq, endSeq: plan.endSeq },
-      sourceEventSeqs: [...plan.shadowedSeqs],
-    })
-
-    state.stats.editsApplied += 1
-    state.stats.tokensSaved += Math.max(0, beforeSpanTokens - afterSpanTokens)
-
-    const updated = renderEditableSurface(session, {
-      protectInitialUser: this.config.protectInitialUser,
-    })
-    writeMirrorFile(state.location, updated.text)
-    state.snapshot = updated
-
-    this.ctx.logger.info(
-      `clm: span edit shadowed ${plan.shadowedSeqs.length} surface nodes `
-      + `(prefix kept=${plan.preservedPrefixTurns}, suffix kept=${plan.preservedSuffixTurns}, `
-      + `~${beforeTotalTokens} -> ~${afterTotalTokens} tokens)`,
-    )
-
-    return {
-      status: 'applied',
-      note: gate.note,
-      beforeTokens: beforeTotalTokens,
-      afterTokens: afterTotalTokens,
-      shadowedSeqs: plan.shadowedSeqs,
-      plan,
     }
   }
 
@@ -642,12 +434,10 @@ export class ClmCompactionEngine extends CompactionEngine {
       if (msg !== null) shadowedTokenCount += this.ctx.tokenMeter.estimateMessage(msg)
     }
 
-    const state = this.getSessionState(session)
     const compactionId = brandString<CompactionId>(randomUUID())
     const noticeText = `[CLM OVERFLOW RECOVERY] The previous model request exceeded the context window, `
       + `so ${shadowedSeqs.length} older surface entries (~${fmt(shadowedTokenCount)} tokens) were `
-      + `automatically shadowed to recover. Please compact your remaining live context in `
-      + `${state.location.displayPath} before continuing.`
+      + 'automatically shadowed to recover. Original events remain in the session history.'
 
     const checkpointMsg = createUserMessage({
       content: [{ type: 'text', text: noticeText }],
@@ -664,12 +454,7 @@ export class ClmCompactionEngine extends CompactionEngine {
       sourceEventSeqs: [...shadowedSeqs],
     })
 
-    state.stats.overflowRecoveries += 1
-    const refreshed = renderEditableSurface(session, {
-      protectInitialUser: this.config.protectInitialUser,
-    })
-    writeMirrorFile(state.location, refreshed.text)
-    state.snapshot = refreshed
+    this.syncFromMirror(session)
 
     this.ctx.logger.warn(
       `clm: overflow fallback shadowed ${shadowedSeqs.length} surface nodes (~${shadowedTokenCount} tokens)`,
@@ -720,8 +505,7 @@ export class ClmCompactionEngine extends CompactionEngine {
   private _registerLifecycleHooks(): void {
     const { ctx } = this
 
-    // 1. Pre-step: sync any out-of-band mirror edits, refresh the mirror file on disk,
-    //    and inject a budget nudge if a threshold was crossed.
+    // Refresh the inspection mirror before each step and report context pressure.
     ctx.on('agent/pre-step', async (
       { agent, signal },
       next,
@@ -730,7 +514,7 @@ export class ClmCompactionEngine extends CompactionEngine {
 
       const cwd = await this._resolveWorkingDirectory(agent, signal)
       const sync = this.syncFromMirror(agent.session, cwd)
-      await this.refreshMirror(agent, signal)
+      await this.compactIfNeeded(agent, 'pressure', signal)
 
       const decision = await next()
       if (decision.kind === 'reject') return decision
@@ -746,9 +530,7 @@ export class ClmCompactionEngine extends CompactionEngine {
       )
 
       const extraNotices: UserMessage[] = []
-      if (sync.status === 'applied' && sync.note) {
-        extraNotices.push(makeNoticeMessage('clm-nudge', 'CLM mirror edit applied', sync.note))
-      } else if (sync.status === 'rejected' && sync.note) {
+      if (sync.status === 'rejected' && sync.note) {
         extraNotices.push(makeNoticeMessage('clm-nudge', 'CLM mirror edit rejected', sync.note))
       }
       if (nudge !== null) {
@@ -762,8 +544,7 @@ export class ClmCompactionEngine extends CompactionEngine {
       }
     })
 
-    // 2. Post-tool-execute: immediately detect edits to the mirror file, commit
-    //    validated changes back to the session surface, and report feedback + gauge.
+    // Restore a changed mirror after tool execution and report the budget.
     ctx.on('tools/post-execute', async (
       exec: ToolExecution,
       _result: Readonly<ToolExecutionResult>,
@@ -778,9 +559,7 @@ export class ClmCompactionEngine extends CompactionEngine {
       const sync = this.syncFromMirror(agent.session, cwd)
 
       const feedbackLines: string[] = []
-      if (sync.status === 'applied' && sync.note) {
-        feedbackLines.push(sync.note)
-      } else if (sync.status === 'rejected' && sync.note) {
+      if (sync.status === 'rejected' && sync.note) {
         feedbackLines.push(sync.note)
       }
 
@@ -802,11 +581,7 @@ export class ClmCompactionEngine extends CompactionEngine {
 
       if (feedbackLines.length === 0) return decision
 
-      const summary = sync.status === 'applied'
-        ? 'CLM context edit applied'
-        : sync.status === 'rejected'
-          ? 'CLM context edit rejected'
-          : 'CLM context status'
+      const summary = sync.status === 'rejected' ? 'CLM mirror restored' : 'CLM context status'
       const feedbackMsg = makeNoticeMessage('clm-nudge', summary, feedbackLines.join('\n'))
       const existing = decision.additionalContexts ?? []
       return {
@@ -833,13 +608,12 @@ export class ClmCompactionEngine extends CompactionEngine {
       if (!this.config.overflowFallback || failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) {
         return next()
       }
-      this.overflowAgents.set(agent.session, agent)
       const state = this.getSessionState(agent.session)
       if (state.overflowRetries >= this.config.maxOverflowRetries) {
         return next()
       }
       const generation = agent.session.surface.replaceGeneration
-      const recovered = this._performOverflowFallback(agent.session)
+      const recovered = this._recoverOverflow(agent)
       if (recovered === null || agent.session.surface.replaceGeneration <= generation) {
         return next()
       }
@@ -862,7 +636,7 @@ export class ClmCompactionEngine extends CompactionEngine {
       cmdCtx.effect(() => cmdCtx.commands.register({
         definitionId: brandString<CommandDefinitionId>('dsh-plugin-clm:clm'),
         name: 'clm',
-        description: 'Inspect CLM mirror status, sync manual edits, or set In-Context Steering policy',
+        description: 'Inspect or refresh the CLM mirror and set session steering',
         input: {
           hint: 'status | steer <policy> | sync | refresh',
         },
@@ -881,8 +655,8 @@ export class ClmCompactionEngine extends CompactionEngine {
                 `CLM Status`,
                 `- Mirror file: ${info.location.absolutePath}`,
                 `- Context usage: ${budgetStr}`,
-                `- Edit gate: ${this.config.editGate}`,
-                `- Edits applied: ${info.stats.editsApplied} (rejected: ${info.stats.editsRejected}, tokens saved: ~${fmt(info.stats.tokensSaved)})`,
+                `- Mirror access: output only`,
+                `- External edits discarded: ${info.stats.editsRejected}`,
                 `- Steering policy: ${info.steering.length > 0 ? info.steering : '(none)'}`,
               ].join('\n'),
             }
@@ -893,7 +667,7 @@ export class ClmCompactionEngine extends CompactionEngine {
             const state = this.getSessionState(session)
             return {
               kind: 'success',
-              text: `Refreshed CLM mirror (${snapshot.turns.length} editable turns) at ${state.location.absolutePath}`,
+              text: `Refreshed CLM mirror (${snapshot.turns.length} visible turns) at ${state.location.absolutePath}`,
             }
           }
 
@@ -903,7 +677,7 @@ export class ClmCompactionEngine extends CompactionEngine {
               return { kind: 'success', text: 'No changes detected in CLM mirror file.' }
             }
             return {
-              kind: outcome.status === 'applied' ? 'success' : 'error',
+              kind: 'error',
               text: outcome.note ?? `Sync result: ${outcome.status}`,
             }
           }
