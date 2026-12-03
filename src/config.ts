@@ -21,10 +21,7 @@ export interface ClmConfig {
    */
   protectInitialUser?: boolean
   /**
-   * Edit acceptance gate:
-   * - `fit` (default): accept any edit whose resulting context fits within budget
-   *   (allows scoreboards, notes, and in-place state trackers).
-   * - `shrink`: accept an edit only when it strictly reduces estimated context tokens.
+   * @deprecated Accepted for configuration compatibility. The mirror is output-only.
    */
   editGate?: EditGateMode
   /**
@@ -40,8 +37,8 @@ export interface ClmConfig {
    */
   nudgeRatios?: number[]
   /**
-   * Budget ratio above which a persistent urgent reminder is attached on every
-   * turn until the model compacts. Set to `0` to disable.
+   * Effective budget ratio that triggers automatic folding and urgent reminders.
+   * Zero disables urgent reminders and defers automatic folding to the full budget.
    */
   urgentRatio?: number
   /**
@@ -99,7 +96,7 @@ export const ClmConfigSchema: z<ClmConfig> = z.object({
   protectInitialUser: z.boolean().default(DEFAULT_CONFIG.protectInitialUser)
     .description('Keep the initial user prompt pinned outside the editable context region.'),
   editGate: z.union([z.const('fit'), z.const('shrink')]).default(DEFAULT_CONFIG.editGate)
-    .description('Accept edits that fit the budget (`fit`) or require strict reduction (`shrink`).'),
+    .description('Legacy setting retained for compatibility. The mirror is output-only.'),
   contextBudgetTokens: z.number().step(1).min(0).default(DEFAULT_CONFIG.contextBudgetTokens)
     .description('Explicit token budget (0 = auto-detect from active model context window).'),
   reserveTokens: z.number().step(1).min(0).default(DEFAULT_CONFIG.reserveTokens)
@@ -107,7 +104,7 @@ export const ClmConfigSchema: z<ClmConfig> = z.object({
   nudgeRatios: z.array(z.number().min(0.05).max(0.99)).default([...DEFAULT_CONFIG.nudgeRatios])
     .description('Budget fractions at which one-shot compaction reminders fire (re-armed after shrinking).'),
   urgentRatio: z.number().min(0).max(0.99).default(DEFAULT_CONFIG.urgentRatio)
-    .description('Budget fraction above which persistent urgent reminders fire every turn (0 disables).'),
+    .description('Budget ratio for automatic folding and urgent reminders. Zero disables urgent reminders and folds at the full budget.'),
   overflowFallback: z.boolean().default(DEFAULT_CONFIG.overflowFallback)
     .description('Automatically recover from CONTEXT_WINDOW_EXCEEDED errors with safe fallback pruning.'),
   maxOverflowRetries: z.number().step(1).min(0).max(20).default(DEFAULT_CONFIG.maxOverflowRetries)

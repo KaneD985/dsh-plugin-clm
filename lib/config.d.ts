@@ -18,10 +18,7 @@ export interface ClmConfig {
      */
     protectInitialUser?: boolean;
     /**
-     * Edit acceptance gate:
-     * - `fit` (default): accept any edit whose resulting context fits within budget
-     *   (allows scoreboards, notes, and in-place state trackers).
-     * - `shrink`: accept an edit only when it strictly reduces estimated context tokens.
+     * @deprecated Accepted for configuration compatibility. The mirror is output-only.
      */
     editGate?: EditGateMode;
     /**
@@ -37,8 +34,8 @@ export interface ClmConfig {
      */
     nudgeRatios?: number[];
     /**
-     * Budget ratio above which a persistent urgent reminder is attached on every
-     * turn until the model compacts. Set to `0` to disable.
+     * Effective budget ratio that triggers automatic folding and urgent reminders.
+     * Zero disables urgent reminders and defers automatic folding to the full budget.
      */
     urgentRatio?: number;
     /**

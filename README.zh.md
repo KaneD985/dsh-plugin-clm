@@ -14,15 +14,12 @@
 
 ## 核心特性
 
-- **实时上下文镜像文件（Context as a File）**：将每个会话的可编辑实时上下文镜像为 `.dsh/clm/LIVE_CTX_<sessionId>.txt`（按 `[[CTX_TURN N role=...]]` 分段，自动写入目录级 `.gitignore` 避免污染仓库 `git status`）。
-- **接管默认自动压缩**：组合包自动禁用固定摘要后端 `compaction-basic`，以 `ClmCompactionEngine` 注册为 `ctx.compaction`，让模型直接通过常规 Shell/Python/文件工具自主删减冗余输出、卸载大块内容、维护工作状态表或自建 `role=notes` 笔记。
-- **最小前缀失效同步（Prefix-Preserving Minimal Diff）**：
-  - 单个 `tool/result` 改写走 1-to-1 原地替换快速路径，不触碰配对的 `assistant/message`；
-  - 跨轮次改写自动保留最长未改动前缀与后缀（最大化复用 KV Cache），自动对齐 `tool-call` / `tool-result` 平衡边界，并自动保护未闭合的活跃工具调用尾部。
-- **100% 无损回放兼容**：仅使用 `dsh` 标准原生事件（`compaction/prune`、`user/message`、`tool/result`），底层只追加日志、Web UI 历史记录与回放全部不受影响，即使后续卸载插件历史会话仍可正常打开。
-- **编辑门控（`fit` / `shrink`）与阶梯提醒**：防止误操作导致上下文膨胀（被拒时自动回滚磁盘镜像文件），提供紧凑的 token 压力仪表与自动重新布防的阈值提醒。
-- **自然语言即时调控（In-Context Steering）**：通过 `/clm steer <指令>` 随时用一句话改变模型的上下文管理策略。
-- **上下文溢出兜底保护**：遭遇上游 `CONTEXT_WINDOW_EXCEEDED` 时自动安全折叠早期平衡历史并重试。
+- **会话镜像。** 在 `.dsh/clm/LIVE_CTX_<sessionId>.txt` 中查看当前历史，各段标题标明消息角色。插件从会话导出镜像，检测到外部编辑后会重新生成文件。
+- **可读回的工具输出。** 收到上下文压力信号或执行 `/compact` 时，宿主从符合条件的工具调用中选出预计节省 token 最多的一次。它将已完成的调用和纯文本结果折叠为一条记录，注明工具名、调用 ID、执行状态和原始结果事件序号。模型可通过 `clm_read_tool_output` 在同一会话中分页读回原文。
+- **用量提醒与引导。** 插件显示 token 用量，在跨过预算阈值时发出提醒。`/clm steer` 可在会话中调整模型管理上下文的指令。
+- **溢出恢复。** 模型服务返回 `CONTEXT_WINDOW_EXCEEDED` 时，CLM 可以压缩较早的历史后重试。
+
+**从可编辑镜像升级。** 升级前请将需要保留的笔记移到单独的项目文件。原先直接写镜像的脚本和编辑器集成，需要改用宿主的压缩操作来更新会话。镜像仍会以明文保存在配置的目录中。已有会话保留旧版本曾接受的改动。需要让所有历史都符合新策略时，请新建会话。
 
 ## 安装方式
 
@@ -50,12 +47,12 @@ dsh plugin --profile desktop add github:KaneD985/dsh-plugin-clm
 
 | 命令 | 说明 |
 | --- | --- |
-| `/clm` 或 `/clm status` | 查看当前镜像文件路径、token 压力、编辑统计与 Steering 策略 |
+| `/clm` 或 `/clm status` | 查看镜像路径、token 用量、会话统计与当前引导策略 |
 | `/clm steer <自然语言策略>` | 为当前会话实时设置上下文管理引导策略（如“每个子任务完成后清理该子任务上下文”） |
 | `/clm steer --clear` | 清除当前会话的自定义 Steering 策略 |
-| `/clm sync` | 立即把你在编辑器中手动修改的镜像文件同步回会话上下文 |
+| `/clm sync` | 检查镜像，发现外部改动时从当前会话重新导出 |
 | `/clm refresh` | 强制从当前会话 surface 重新渲染镜像文件 |
-| `/compact` | 同步待提交的镜像编辑（或刷新镜像文件） |
+| `/compact` | 折叠一组符合条件的工具调用与结果，预计至少节省 256 个 token 时生效 |
 
 ## 配置项
 
@@ -64,12 +61,12 @@ dsh plugin --profile desktop add github:KaneD985/dsh-plugin-clm
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `mirrorDir` | `".dsh/clm"` | 镜像文件目录（相对工作区 `cwd` 或绝对路径） |
-| `protectInitialUser` | `true` | 将系统提示词与首条用户任务固定在可编辑区之外 |
-| `editGate` | `"fit"` | `"fit"`（预算内允许任意编辑）或 `"shrink"`（严格要求缩减） |
+| `protectInitialUser` | `true` | 将系统提示词和首条用户任务排除在导出的历史之外 |
+| `editGate` | `"fit"` | 兼容旧配置。`"fit"` 和 `"shrink"` 均保持镜像为单向导出 |
 | `contextBudgetTokens` | `0` | 显式 token 预算（`0` = 自动使用当前模型上下文窗口） |
 | `reserveTokens` | `2048` | 为模型输出预留的 token 余量 |
 | `nudgeRatios` | `[0.5, 0.75, 0.9]` | 阶梯式一次性提醒阈值（压回阈值下方后自动重新布防） |
-| `urgentRatio` | `0.85` | 超过该比例时每轮发出紧急压缩提醒（`0` 关闭） |
+| `urgentRatio` | `0.85` | 用量达到有效预算的该比例时，发出紧急提醒并尝试自动折叠。取 `0` 时关闭紧急提醒，达到全部有效预算时才尝试折叠。 |
 | `overflowFallback` | `true` | 遇到 `CONTEXT_WINDOW_EXCEEDED` 时启用安全溢出兜底 |
 | `maxOverflowRetries` | `3` | 单轮连续溢出兜底最大重试次数 |
 | `steeringInstruction` | `""` | 默认自然语言上下文管理引导策略 |

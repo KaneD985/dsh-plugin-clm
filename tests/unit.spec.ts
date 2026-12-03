@@ -122,6 +122,7 @@ describe('SessionBudgetTracker', () => {
     // Crosses 50%: fires once.
     const at55 = tracker.evaluate(5500, undefined, cfg, '.dsh/clm/LIVE.txt')
     expect(at55.nudge).toContain('CLM NOTICE')
+    expect(at55.nudge).not.toContain('in .dsh/clm/LIVE.txt')
     expect(at55.gauge).toContain('55%')
 
     // Still at 60%: does not repeat 50% notice.
@@ -132,7 +133,9 @@ describe('SessionBudgetTracker', () => {
     expect(tracker.evaluate(5200, undefined, cfg, '.dsh/clm/LIVE.txt').nudge).toContain('CLM NOTICE')
 
     // Hits urgent band (92%): fires on every turn persistently.
-    expect(tracker.evaluate(9200, undefined, cfg, '.dsh/clm/LIVE.txt').nudge).toContain('CLM URGENT')
+    const urgent = tracker.evaluate(9200, undefined, cfg, '.dsh/clm/LIVE.txt').nudge
+    expect(urgent).toContain('CLM URGENT')
+    expect(urgent).not.toContain('in .dsh/clm/LIVE.txt')
     expect(tracker.evaluate(9300, undefined, cfg, '.dsh/clm/LIVE.txt').nudge).toContain('CLM URGENT')
   })
 })
@@ -175,6 +178,8 @@ describe('buildClmSystemPromptSection', () => {
     })
     expect(text).toContain('.dsh/clm/LIVE_CTX_s1.txt')
     expect(text).toContain('30,000 tokens')
+    expect(text).toMatch(/read.only|output.only|one.way/i)
+    expect(text).not.toContain('python3 -')
     expect(text).toContain('Compact at sub-question boundaries')
   })
 })

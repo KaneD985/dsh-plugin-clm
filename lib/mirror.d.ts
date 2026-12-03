@@ -22,6 +22,8 @@ export declare function resolveMirrorLocation(cwd: string, mirrorDir: string, se
 export declare function ensureMirrorDirectory(directory: string): void;
 /** Atomically write the mirror file to prevent partial reads by concurrent tools. */
 export declare function writeMirrorFile(location: MirrorFileLocation, content: string): void;
+/** Compare with host bytes using bounded reads. Disk content never enters the session. */
+export declare function compareMirrorFile(location: MirrorFileLocation, text: string): 'equal' | 'different' | 'missing';
 /** Read current mirror file content and hash, or null if absent. */
 export declare function readMirrorFile(location: MirrorFileLocation): {
     readonly text: string;
