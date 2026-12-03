@@ -9,7 +9,7 @@ dsh-plugin-clm — Attribution & Third-Party Notices
      Trillium Labs), arXiv:2609.37725 (September 2026).
    - Official Repository: https://github.com/facebookresearch/context-language-models
      (licensed under CC-BY-NC-4.0, Copyright (c) Meta Platforms, Inc. and affiliates).
-   - Relationship: This project (`dsh-plugin-clm`) is an independent, clean-room
+   - Relationship: This project (`dsh-plugin-clm`) is an independent
      TypeScript implementation of the "Context as a File", edit-gating, and
      In-Context Steering concepts proposed in the CLM paper and demonstrated in
      `facebookresearch/context-language-models`, adapted natively for the
@@ -23,6 +23,7 @@ dsh-plugin-clm — Attribution & Third-Party Notices
      public Cordis service and bundle extension interfaces (`peerDependencies`).
 
 Disclaimer (No Official Endorsement):
-This is an independent community plugin maintained by Kane Deng (KaneD985).
-It is not affiliated with, sponsored by, or officially endorsed by Meta
-Platforms, Inc., the University of Washington, or DeepSeek AI.
+This is an independent, unofficial community plugin maintained by Kane Deng
+(KaneD985). It is not affiliated with, sponsored by, or officially endorsed by
+Meta Platforms, Inc., the University of Washington, or DeepSeek AI. All third-
+party product names and trademarks belong to their respective owners.

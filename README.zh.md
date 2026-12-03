@@ -78,6 +78,10 @@ dsh plugin --profile desktop add github:KaneD985/dsh-plugin-clm
 
 > **1M 上下文窗口使用建议**：默认 `contextBudgetTokens: 0` 会沿用模型完整窗口（如 1M 时 50% 提醒要到 ~500K tokens 才触发）。如果希望模型更积极保持上下文精简、降低调用成本，建议将 `contextBudgetTokens` 设为 `64000` 或 `128000`，或配置一条默认 `steeringInstruction`。
 
+## 安全边界说明
+
+CLM 范式会将活跃上下文镜像为工作区内的可写文件（`.dsh/clm/LIVE_CTX_<sessionId>.txt`），因此同一目录下具有写权限的其他进程理论上也能修改该文件。建议仅在**受信任的工作区或隔离容器沙箱**内使用本插件，避免在未隔离环境下执行不可信脚本。
+
 ## 本地开发与验证
 
 ```bash

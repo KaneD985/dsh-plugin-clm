@@ -78,6 +78,10 @@ Configure under the `clm` entry in your profile's `cordis.patch.yml` (or via the
 
 > **Tip for 1M-context models**: With `contextBudgetTokens: 0`, the 50% reminder will not fire until ~500K tokens. If you prefer proactive context hygiene and lower token costs, set `contextBudgetTokens` to a tighter target such as `64000` or `128000`, or configure a default `steeringInstruction`.
 
+## Security & Trust Boundary
+
+Because CLM intentionally mirrors active conversation state to a writable file (`.dsh/clm/LIVE_CTX_<sessionId>.txt`) inside the workspace, any process running with write access to that directory can modify the mirror file. Use this plugin in **trusted workspaces or isolated container sandboxes**, and avoid running untrusted build/test scripts in the same directory without isolation.
+
 ## Development
 
 ```bash
